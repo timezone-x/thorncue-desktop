@@ -1,6 +1,6 @@
 //! ThornCue packages (`.tqs` shows, `.tqc` cue files, `.tqg` group files), format version 1,
-//! spec 1.1. `docs/format/FORMAT.md` is the spec;
-//! this is a port of `docs/format/tools/tqs_ref.py`, following the spec where they differ.
+//! spec 1.2 (section 7's naming and zips are `audio_export.rs`). `docs/format/FORMAT.md` is
+//! the spec; this is a port of `docs/format/tools/tqs_ref.py`, following the spec where they differ.
 //!
 //! No Tauri and no kira here (CLAUDE.md rule 6).
 

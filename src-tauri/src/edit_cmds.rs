@@ -40,6 +40,8 @@ fn edit(
     let (m, focus) = editing::apply(&s.manifest, e)?;
     s.manifest = m;
     s.dirty = true;
+    // Standby 0 is a placeholder: UpdatePlan keeps standby on the cue it was on (core.rs
+    // `update_plan`). Only LoadShow reads the plan's standby.
     let plan = crate::playback::plan_for(&s.dir, &s.manifest, 0);
     let show = view(s);
     drop(guard);

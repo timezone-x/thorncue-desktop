@@ -56,6 +56,9 @@ export async function resync() {
 
 function accept(s: EngineSnapshot) {
   if (!isSnapshot(s)) return;
+  // Drop stale events, but not on a status change: Rust's Engine::send marks the stored
+  // snapshot Restarting without bumping its revision, so a resync can carry the same or a
+  // lower revision and still be the newer news.
   if (engine.snap && s.revision < engine.snap.revision && s.status === engine.snap.status) return;
   engine.snap = s;
   if (s.running.length === 0 && s.audition === null) engine.positions = [];

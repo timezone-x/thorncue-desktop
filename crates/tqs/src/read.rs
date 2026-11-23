@@ -110,6 +110,8 @@ pub fn read_package_of(
         }
     }
 
+    // `tmp` is a `TempDir`: it deletes itself when dropped. Every `return Err` / `?` below drops
+    // it, which is how a rejected package leaves nothing behind. Only `move_into_place` keeps it.
     let tmp = make_temp_dir(dest_dir)?;
     let audio_dir = tmp.path().join("audio");
     std::fs::create_dir(&audio_dir).map_err(TqsError::io("create", &audio_dir))?;

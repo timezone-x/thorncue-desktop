@@ -165,5 +165,6 @@ impl Drop for PrepPool {
     }
 }
 
-/// The error a worker reports for a file that isn't on disk.
+/// The error a worker reports for a file that isn't on disk. The leading NUL means no real
+/// decoder message can equal it, so `Core::on_prep` can tell Missing from Failed by comparing.
 pub(crate) const MISSING: &str = "\u{0}missing";

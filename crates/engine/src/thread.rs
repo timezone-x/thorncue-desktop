@@ -184,6 +184,9 @@ impl Engine {
             return Err(EngineError::Restarting);
         }
         if matches!(cmd, Command::RestartAudio) {
+            // Set here, on the caller's thread, before the command is queued: a GO sent right
+            // after it is refused at once instead of queuing behind the restart and firing on
+            // the new device. The engine thread clears it when the restart has been handled.
             self.shared.restarting.store(true, Ordering::Release);
             if let Ok(mut s) = self.shared.snapshot.lock() {
                 s.status = EngineStatus::Restarting;

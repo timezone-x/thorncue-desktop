@@ -232,6 +232,10 @@ impl Effect for CueGain {
                     .store(GainPhase::Playing as u8, Ordering::Release);
             } else {
                 // The sound hasn't started either; keep whatever silence came in.
+                // A stop requested now (Stop all with a stop fade, during a pre-wait) is only
+                // read once the sound starts, below: it then fades from `last_gain`, which is
+                // still 0, so the cue stays silent and reports Silent after the fade time. Until
+                // then the engine still lists it as running (docs/KNOWN-ISSUES.md).
                 for f in input.iter_mut() {
                     *f = Frame::ZERO;
                 }

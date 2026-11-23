@@ -546,6 +546,8 @@ impl<B: EngineBackend, A: EngineBackend> Core<B, A> {
     /// same cue (web keepStandby), a playing cue's volume changes live, and only new files
     /// and new edits are prepared.
     fn update_plan(&mut self, plan: ShowPlan) {
+        // `plan.standby` is ignored here on purpose: standby follows the cue it was on (by id),
+        // so the app can send any value (edit_cmds.rs sends 0).
         let standby_id = self.plan.cues.get(self.standby).map(|c| c.id.clone());
         let old_standby = self.standby;
         let ids: Vec<String> = self.plan.cues.iter().map(|c| c.id.clone()).collect();
@@ -649,6 +651,9 @@ impl<B: EngineBackend, A: EngineBackend> Core<B, A> {
 
         let mut order: Vec<usize> = (0..self.plan.cues.len()).collect();
         let s = self.standby as i64;
+        // Decode order: standby, then one after, one before, two after, two before... The key
+        // is 2d for cues d ahead and 2d-1 for cues d behind, so the cue the operator is about
+        // to GO is ready first, and "ahead" wins a tie with "behind".
         order.sort_by_key(|&i| {
             let d = i as i64 - s;
             if d >= 0 { 2 * d } else { -2 * d - 1 }
