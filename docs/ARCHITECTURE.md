@@ -1,6 +1,185 @@
 # ThornCue desktop: architecture
 
-The decisions below are made. If one turns out to be wrong in practice (an API doesn't exist, a crate can't do what's described), stop and say so rather than quietly working around it.
+This file has two halves. **Part 1** is the orientation: what the app is, where things live, how the main operations flow through the code, the data models and the dependencies. **Part 2** is the design record written before the code (M0), kept because it says *why*; where the code has since moved on, Part 2 says so.
+
+For a guided reading order with the Rust explained, see [`TOUR.md`](TOUR.md). For step-by-step recipes, [`HOWTO.md`](HOWTO.md). For where things stand, [`../STATUS.md`](../STATUS.md).
+
+---
+
+# Part 1: orientation
+
+## In three sentences
+
+ThornCue desktop plays a theatre show's sound cues in order: the operator puts a cue on standby, presses GO (Space), and the app plays it with its fades, pre-wait, loop and auto-continue exactly as the shared spec (`docs/format/FORMAT.md` 2.5) defines. It's a Tauri app: a Rust process owns the audio, timing, files and network, and a Svelte webview only draws the state and sends intents, so reloading the UI never stops a cue. Shows are `.tqs` packages (the same format ThornCue Web exports), stored unpacked in a local library, and can be edited, trimmed, grouped and exported here with no network.
+
+## Map of the repository
+
+```
+Cargo.toml               Rust workspace: the three crates below share one Cargo.lock and target/
+package.json             the UI's npm deps and scripts (vite, svelte-check, tauri CLI)
+index.html, vite.config.ts, svelte.config.js, tsconfig.json   UI build config
+
+crates/tqs/              the file format. No Tauri, no audio engine: plain Rust you can test alone.
+  src/manifest.rs          Manifest/Cue/Asset/Group types + the normaliser (validate, clamp, default)
+  src/read.rs              read_package: unzip into a temp folder, check everything, rename into place
+  src/zipcheck.rs          zip safety rules (FORMAT.md 1.3): names, sizes, zip bombs, symlinks
+  src/write.rs             write_package / write_piece: zip a show folder atomically
+  src/legacy.rs            the web's old "Export ZIP" → library folder
+  src/audio.rs             "is this really playable audio?" (symphonia probe + decode a few packets)
+  src/audio_export.rs      FORMAT.md 7: cue numbers, file names, cue-list.csv, the audio zip
+  tests/                   fixture tests driven by docs/format/fixtures/index.json; format_copy.rs
+                           fails if docs/format/ was edited
+
+crates/engine/           the cue engine on kira. No Tauri. Tested with a fake sound card.
+  src/thread.rs            Engine: the handle the app holds; spawns the engine thread + device watcher
+  src/core.rs              Core: every playback rule (GO, Stop all, pause, continue, restart, outputs)
+  src/gain.rs              CueGain: the per-cue gain effect that runs on the audio thread (fades)
+  src/prep.rs              prep pool: 2 threads that decode files and render edits off the engine thread
+  src/edit.rs              trims and cuts → the audio that plays (4 ms joins)
+  src/plan.rs              ShowPlan/PlanCue: the engine's own copy of the cue list
+  src/state.rs             Snapshot/Event: what the engine reports back
+  src/outputs.rs           show/audition device rules (pure functions, unit-tested)
+  src/backend.rs           EngineBackend trait; AuditionBackend (our cpal stream); TestBackend
+  src/export.rs            render a cue to samples, WAV and MP3 (same edit + envelope as playback)
+  src/peaks.rs             waveform peaks for the trim editor
+  tests/engine.rs          63 playback tests against ladder-dc.wav, sample-accurate
+  tests/export.rs          WAV/MP3 render tests
+
+src-tauri/               the app: glues the crates to the window. The only crate that knows Tauri.
+  src/lib.rs               startup (AppState, engine, window) and the list of every command
+  src/commands.rs          settings, library, open/close show, transport commands
+  src/edit_cmds.rs         editing commands (each goes through editing::apply)
+  src/editing.rs           pure edit functions on a Manifest (add/move/delete cues, groups, pieces)
+  src/playback.rs          starts the engine, forwards its events to the webview, saves standby
+  src/saver.rs             autosave thread (300 ms debounce, atomic write)
+  src/library.rs           the library folder on disk: import, open, .bak recovery, delete to trash
+  src/session.rs           keep-awake + crash-recovery marker
+  src/settings.rs          settings.json (theme, outputs, GO lockout, …)
+  src/web.rs, web_cmds.rs  ThornCue Web API client and its commands; web_tests.rs has a mock server
+  src/audio_export.rs, export_cmds.rs   Export audio… and Export ▾
+  src/sample.rs            the bundled sample show (sample/sample-show.tqs, embedded at build time)
+  src/fsutil.rs            atomic_write (temp file, fsync, rename)
+  tauri.conf.json          window, CSP, bundle (installers) settings
+  capabilities/            which Tauri plugin APIs the webview may use (core, dialogs)
+
+src/                     the Svelte 5 + TypeScript UI. Draws state; never decides playback.
+  App.svelte               screen switcher, drag-and-drop, reload/crash recovery on start
+  screens/                 Library, Show (transport + cue table + keyboard), Settings, WebShows
+  components/              Inspector, Trim (waveform editor), OutputsBar, dialogs
+  lib/api.ts               typed wrappers around every Tauri command + the TS copies of Rust types
+  lib/engine.svelte.ts     mirror of the engine's state (listens to engine://state / positions)
+  lib/*.ts                 small helpers: cue numbers, groups, theme, toast, importer
+  styles/tokens.css        the design tokens (colours per theme). The only place colours live.
+  styles/app.css           component styles, tokens only
+
+docs/                    ARCHITECTURE (this), TOUR, HOWTO, KNOWN-ISSUES, PROGRESS (milestone log),
+                         AUDIT (the web audit this app was built from), PROMPT (the original brief)
+docs/format/             copy of thorncue-spec's format/. Read-only here (see AGENTS.md).
+reference/web/           the web version's show page, CSS and design doc, for porting. Not built.
+.github/workflows/       ci.yml (Linux checks on PRs), release.yml (installers on v* tags)
+```
+
+Why three crates: `tqs` and `engine` never depend on Tauri, so `cargo test -p tqs -p engine` runs anywhere, including CI with no sound card and no window. Only `src-tauri` needs the webview libraries.
+
+## How the main operations flow
+
+Each step names the function to open. Line numbers drift; search for the function name if a number is off.
+
+### 1. GO: a keypress becomes sound
+
+1. **Key** `src/screens/Show.svelte` `onKeydown` (line 670): Space outside a text field and with no dialog open calls `go()`, which calls `transport.go()` (`src/lib/api.ts`, `transport`, line 200) → `invoke("go")`.
+2. **Command** `src-tauri/src/commands.rs` `go` (line 374) → `send` (line 357) → `Engine::send` (`crates/engine/src/thread.rs` line 175). `send` refuses playback commands while a restart is in progress, then pushes the command onto a crossbeam channel. Nothing here waits.
+3. **Engine thread** loop (`thread.rs`, the `select!` at line 111) wakes immediately and calls `Core::handle` (`crates/engine/src/core.rs` line 453) → `go` (line 725: GO lockout, end of list) → `fire` (line 753: moves standby on; a silence cue stops everything, a fade-out cue fades everything) → `start_audio` (line 798).
+4. **Start**: if the cue's audio is decoded, `play_from` (line 840) schedules the sound on the *show clock* after its pre-wait, on its own kira sub-track with a `CueGain` effect (`crates/engine/src/gain.rs`) that applies volume and fades sample by sample. If it's still decoding, a `PendingStart` is recorded; `on_prep` (line 1433) starts it when the decode lands, unless Stop all cleared it first (the web's bug W1).
+5. **Bookkeeping**: after every command and every 10 ms, `Core::tick` (line 1527) retires finished cues and fires auto-continues (`retire_finished`, line 1582), watches the device (`check_heartbeat`), and if anything changed sends `Event::State(Snapshot)`, plus `Event::Positions` at ~30 Hz while something plays.
+6. **Back to the UI**: the event closure stores a copy of the snapshot (for reloads) and pushes the event into a channel; the forwarder thread in `src-tauri/src/playback.rs` `start_engine` (line 18) emits `engine://state` / `engine://positions`. `src/lib/engine.svelte.ts` listens, replaces its `$state`, and Svelte redraws the transport and rows.
+
+### 2. Editing a cue, then autosave
+
+1. The inspector (`src/components/Inspector.svelte`) calls its `onEdit` prop, which is `updateCue` in `src/screens/Show.svelte` (line 253) → `edit()` there (line 242: applies the returned show and shows any error) → `editApi.updateCue` (`src/lib/api.ts` line 274) → `invoke("update_cue")` → `edit_cmds::update_cue` → `edit` (`src-tauri/src/edit_cmds.rs` line 28).
+2. `edit` locks the open show and calls `editing::apply` (`src-tauri/src/editing.rs` line 295). Every edit works the same way: manifest → JSON value → change it → back through `tqs::normalise_manifest`, so an edited show is valid by exactly the rules of an import. Only fields in `EDITABLE` (line 16) can be patched.
+3. The new manifest replaces the old one (`dirty = true`), and the engine gets `Command::UpdatePlan` (`core.rs` `update_plan`, line 548): running cues keep playing (matched by id), standby stays on its cue, a playing cue's volume changes live, and only new files or new trims are prepared.
+4. `saver.ping()` wakes the autosave thread (`src-tauri/src/saver.rs` `start`, line 31), which waits until edits stop for 300 ms, then `save_now` (line 59) writes `manifest.json` with `fsutil::atomic_write` (temp file, fsync, rename) and emits `show://save`. Closing, switching shows, exporting and quitting call `save_now` directly (`src-tauri/src/lib.rs`, the `.run` handler at line 175).
+
+### 3. Importing a show file
+
+1. **Import file…** on the Library, or a drop on the window (`src/App.svelte` line 72), → `importFiles` (`src/lib/importer.svelte.ts`) → `api.importFile(path)`.
+2. `commands::import_file` (`src-tauri/src/commands.rs` line 152) is `async` and does the work in `spawn_blocking`, so the window stays responsive; progress goes out as `import://progress`.
+3. `Library::import_file` (`src-tauri/src/library.rs` line 328) asks `tqs::detect_kind` (`crates/tqs/src/read.rs` line 233) what the zip is: a `.tqs`, the web's old Export ZIP (`legacy.rs`), or an audio export with a `.tqs` inside (`audio_export.rs`).
+4. `read_package_of` (`read.rs` line 46): zip safety checks (`zipcheck::check`), manifest parse and normalise, every audio file copied with its size and SHA-256 counted as it goes and probed as real audio, all into a hidden temp folder in the library; only when everything passed is it renamed to `library/<new uuid>/` (`move_into_place`, line 193). A refusal deletes the temp folder, so nothing is left behind.
+
+### 4. The webview reloads (or crashes) mid-show
+
+Nothing in Rust notices. When the page comes back, `src/App.svelte` `onMount` calls `startEngineMirror` (`engine.svelte.ts`), which asks `get_engine_state` for the stored snapshot (`Engine::snapshot`, `thread.rs` line 203), and `transport.openShow()` → `get_open_show`, which returns the open show from `AppState`. The Show screen redraws with whatever is playing. If the *whole app* died, `session.rs` finds its `session.json` marker at the next start and `recover_session` reopens that show at its saved standby; nothing plays until GO.
+
+### 5. Importing from ThornCue Web
+
+`src/screens/WebShows.svelte` → `web_list` (status per show from `web_cmds.rs` `status_of`, line 175: Not imported / Imported / Update available / Changed here and on the web) → `web_import` → `import` (line 253) → `WebClient::download_show` (`src-tauri/src/web.rs` line 292), which streams the package to `<app_data>/tmp` with `If-None-Match` (304 = already up to date), then the same `tqs` read as a file import. The token lives in the OS keychain (`keyring`); it's never logged, put in a URL, or sent to the webview.
+
+### 6. Export audio…
+
+`export_cmds::start_audio_export` (line 112) → `run` (line 129) on a blocking task: save first, snapshot the manifest, then `audio_export::build_zip` (`src-tauri/src/audio_export.rs` line 194) decodes each file itself, renders with `engine::cue_samples` (`crates/engine/src/export.rs` line 42, the same edit and envelope playback uses), and names/lists/zips with `tqs`. A Stop flag is checked between cues. The engine thread is never involved, so GO keeps working.
+
+## Data models and how they relate
+
+```
+ on disk                         in memory (src-tauri)              in the engine thread
+ ───────                         ─────────────────────              ────────────────────
+ library/<uuid>/                 AppState (lib.rs:30)
+   manifest.json  ──read──▶        open_show: LoadedShow ──plan_for──▶ ShowPlan { cues: Vec<PlanCue>, standby }
+   manifest.json.bak                 .manifest: tqs::Manifest         (asset ids resolved to file paths)
+   audio/<asset>.<ext>               .local: LocalState                       │
+   local.json     ──read──▶          .dirty                                    ▼
+ settings.json    ──read──▶        settings: Settings                Core.assets: decoded audio per file,
+ session.json  (crash marker)      engine: Engine (handle) ─commands─▶   rendered edits per (trim, cuts)
+ OS keychain   (web token)         library, saver, session          Core.running: what's playing now
+                                                                            │ Event::State(Snapshot)
+                                   src/lib/engine.svelte.ts  ◀── events ────┘
+```
+
+- **`tqs::Manifest`** (`crates/tqs/src/manifest.rs` line 76) is the show: `show` (name, author, notes, `source` if it came from the web), `groups`, `assets` (id → `audio/<id>.<ext>`, sha256, bytes) and `cues`. A **`Cue`** (line 209) points at an asset by id (`asset`, `None` for silence and fade-out cues) and at a group by id (`group`). Every struct has an `extra` map so fields from a newer spec survive a round trip. The JSON shape is FORMAT.md section 2.
+- **`LocalState`** (`src-tauri/src/library.rs` line 24) is per-machine state that is *not* part of the show: standby, last opened, where it was imported from, collapsed groups. Kept in `local.json`, never exported.
+- **`LoadedShow`** (`library.rs` line 80) is the open show: its folder, manifest, local state and a `dirty` flag the autosave reads.
+- **`ShowPlan` / `PlanCue`** (`crates/engine/src/plan.rs`) are the engine's own copy, built by `playback::plan_for` (`src-tauri/src/playback.rs` line 103). The engine never reads the manifest or the disk layout.
+- **Inside `Core`** (`core.rs`): `assets: Vec<Asset>` (one decode per file, shared by every cue that uses it, plus each distinct edit of it keyed by `EditKey`), `running: Vec<Running>` (sounds and timers), `pending` (GOs waiting on a decode), `standby`, `paused`.
+- **`Snapshot`** (`crates/engine/src/state.rs`) is everything the UI shows about playback. Its TypeScript twin is `EngineSnapshot` in `src/lib/api.ts` (line 135): **kept in step by hand**; there's no code generation.
+- **`Settings`** (`src-tauri/src/settings.rs` line 17) is `settings.json` in the OS config folder: theme, outputs, GO lockout, stop fade, web server, sample show id.
+
+## External dependencies and why each exists
+
+Rust (versions in each `Cargo.toml`; `Cargo.lock` pins them):
+
+| Crate | Used in | Why |
+|---|---|---|
+| `tauri`, `tauri-build`, `tauri-plugin-dialog` | src-tauri | The app shell: a native window with a webview, commands from JS to Rust, events back, installers. The dialog plugin gives native open/save dialogs. |
+| `kira` (+ `aac`, `isomp4`, `aiff`) | engine | Audio playback: output through cpal, decoding through symphonia, sample-accurate clocks, sub-tracks we can pause, and a mock backend for tests. |
+| `symphonia` | tqs | Checking an imported file is playable, and reading its rate/length, without pulling the engine into the format crate. Same version kira uses, so there's one copy. |
+| `mp3lame-encoder` | engine | MP3 export (FORMAT.md 7.2). Builds LAME (LGPL) from C source, so it needs a C compiler on every platform. |
+| `crossbeam-channel` | engine, src-tauri | Channels between threads with `select!` (wait on commands, decode results and a timeout at once). |
+| `zip` | tqs | Reading and writing `.tqs` (a zip). Only deflate is enabled. |
+| `serde`, `serde_json` (`preserve_order`, `float_roundtrip`) | all | JSON for manifests, settings, events. `preserve_order` keeps unknown fields where they were; `float_roundtrip` so numbers survive a save exactly. |
+| `indexmap` | tqs | An ordered map for `assets`, so a re-export lists assets in the same order. |
+| `sha2` | tqs, src-tauri | SHA-256 of every audio file (the manifest records it; imports check it). |
+| `tempfile` | all | Temp files/folders that delete themselves, and `persist` for atomic rename (also on Windows). |
+| `thiserror` | tqs, engine | Error enums with user-facing messages (`#[error("…")]`). |
+| `anyhow` | src-tauri | Quick error context (`.context("…")`) inside the app. Never shown to the user directly. |
+| `tracing`, `tracing-subscriber` | all | Logging (`RUST_LOG`-style filter; defaults in `lib.rs`). |
+| `reqwest` (blocking, rustls) | src-tauri | HTTP to ThornCue Web. rustls so no OpenSSL to bundle. |
+| `keyring` | src-tauri | The web API token in the OS keychain. |
+| `keepawake` | src-tauri | Stop the OS sleeping while a show is open. |
+| `trash` | src-tauri | Deleting a show moves it to the OS bin (rule 4: never lose a show). |
+| `uuid` | src-tauri | Library folder ids and new cue/asset ids. |
+| `tiny_http` (dev) | src-tauri tests | A tiny mock ThornCue Web server in `web_tests.rs`. |
+
+JavaScript (`package.json`): `svelte` (UI framework; version 5, "runes"), `@sveltejs/vite-plugin-svelte` + `vite` (dev server and build), `typescript` + `svelte-check` + `@tsconfig/svelte` (type checking: `npm run check`), `@tauri-apps/api` (`invoke`, `listen`), `@tauri-apps/plugin-dialog` (file dialogs), `@tauri-apps/cli` (`npm run tauri dev/build`), `@types/node` (types for the config files).
+
+System (Linux builds): `libwebkit2gtk-4.1-dev` (the webview), `librsvg2-dev`, `libasound2-dev` (ALSA, for cpal), `libdbus-1-dev` (keyring, keepawake), `pkg-config`, a C compiler (LAME).
+
+---
+
+# Part 2: design record
+
+The decisions below were made before the code was written (M0) and still hold. If one turns out to be wrong in practice (an API doesn't exist, a crate can't do what's described), stop and say so rather than quietly working around it.
 
 ## The one rule
 
@@ -24,20 +203,7 @@ Versions: use the newest stable release of each when you add it, and check docs.
 
 ## Repository layout
 
-```
-Cargo.toml              workspace: crates/tqs, crates/engine, src-tauri
-crates/tqs/             .tqs read/write/legacy import. Pure Rust, no Tauri, no kira.
-crates/engine/          the cue engine. kira, no Tauri. Testable with kira's MockBackend.
-src-tauri/              the app: Tauri commands, library, settings, web client, wiring.
-src/                    Svelte UI.
-docs/format/            shared .tqs spec, schema, fixtures, reference tool. DO NOT EDIT.
-docs/ARCHITECTURE.md    this file
-docs/AUDIT.md           audit of the web version
-reference/web/          read-only copies of the web version's show page, CSS and DESIGN.md, for porting
-.github/workflows/      CI
-```
-
-`crates/engine` and `crates/tqs` must not depend on Tauri. That keeps them testable with plain `cargo test` and is what lets CI test audio without a sound card.
+See [Map of the repository](#map-of-the-repository) in Part 1. `crates/engine` and `crates/tqs` must not depend on Tauri. That keeps them testable with plain `cargo test` and is what lets CI test audio without a sound card.
 
 ## Threads and data flow
 
@@ -217,7 +383,7 @@ The show screen must never steal focus from the transport when something updates
 
 ## CI and builds
 
-- On every push: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (workspace), `npm run check` (svelte-check), `npm run build`. Linux runner needs `libwebkit2gtk-4.1-dev librsvg2-dev libasound2-dev` (ALSA headers for cpal).
-- On tags `v*`: `tauri-apps/tauri-action` builds unsigned installers for Windows (MSI/NSIS), macOS (universal DMG) and Linux (AppImage + .deb) and attaches them to a draft release.
+- **Pull requests** (and by hand, Actions → CI → Run workflow) run one Linux job (`.github/workflows/ci.yml`): `npm run check`, `npm run build`, `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`. Changes to only `*.md` or `docs/` skip it. (The original plan was every push on all three OSes; it was cut to save CI time, so Windows/macOS code is only compiled at release.) The Linux runner needs `libwebkit2gtk-4.1-dev librsvg2-dev libasound2-dev libdbus-1-dev pkg-config`.
+- **Tags `v*`**: `release.yml` runs `tauri-apps/tauri-action`, which builds unsigned installers for Windows (MSI/NSIS), macOS (universal DMG) and Linux (AppImage + .deb) and attaches them to a draft release.
 - Unsigned builds trigger Gatekeeper and SmartScreen warnings. Signing is a later decision; the README explains how to open an unsigned build.
-- App identifier `xyz.thorngate.thorncue`, product name `ThornCue`. Register `.tqs` as a file association in the bundle config (opening one imports it).
+- App identifier `xyz.thorngate.thorncue`, product name `ThornCue`. Registering `.tqs`/`.tqc`/`.tqg` as file associations is still to do (M8, thorncue-spec#8); `tauri.conf.json` has none yet.

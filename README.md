@@ -62,7 +62,7 @@ cargo fmt --all --check
 npm run check                                 # svelte-check / TypeScript
 ```
 
-CI runs all of these on Linux, Windows and macOS for every push. Pushing a tag `v*` builds unsigned installers for all three and attaches them to a draft GitHub release.
+CI runs all of these on Linux for every pull request (`.github/workflows/ci.yml`). Windows and macOS are built only when a tag `v*` is pushed, which builds unsigned installers for all three and attaches them to a draft GitHub release.
 
 ## Layout
 
@@ -71,7 +71,8 @@ crates/tqs/        .tqs show format: read, write, legacy web zip import
 crates/engine/     the cue engine, on kira
 src-tauri/         the Tauri app: commands, library, settings, web import
 src/               Svelte 5 + TypeScript UI
-docs/              architecture, audit, progress, and the shared .tqs format spec
+docs/              architecture, tour, how-to recipes, known issues, progress, and the shared .tqs format spec
+reference/web/     the web version's show page, for porting (not built)
 ```
 
-Read `docs/ARCHITECTURE.md` before changing anything structural. The show format and the playback rules are in `docs/format/FORMAT.md`.
+New here? Start with `STATUS.md` (where the project stands), then `docs/ARCHITECTURE.md` (how it fits together), `docs/TOUR.md` (a reading order, with the Rust explained) and `docs/HOWTO.md` (recipes for common changes). Known problems are in `docs/KNOWN-ISSUES.md`; rules for AI tools in `AGENTS.md`. The show format and the playback rules are in `docs/format/FORMAT.md`.
